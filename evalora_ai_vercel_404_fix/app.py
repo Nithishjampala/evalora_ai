@@ -13,14 +13,42 @@ SPREADSHEET_ID=os.getenv("SPREADSHEET_ID","1L8FuY_CFURGrRkWbEFAG_QsHTyF0oUJYfpCf
 WORKSHEET=os.getenv("GOOGLE_WORKSHEET","Evaluations")
 MODELS=["gemini-3.5-flash-lite"]  # Evalora uses only this model; no fallback models.
 RATING_SCORES={"Outstanding":100,"Very Good":85,"Good":70,"Needs Improvement":40,"Incomplete":0}
+RATED_QUESTIONS={"Ideation":5,"Design":5,"Build":4,"Demo":4}
 BASE_HEADERS=["Name","Project ID","Project Name","Phase Type","Questions","AI Confidence Score","Feedback","Suggestions","Overall Score"]
 EXTRA_HEADERS=["Model Name","Answer Accuracy (%)"]
 HEADERS=BASE_HEADERS+EXTRA_HEADERS
 PHASES={
-"Ideation":["How well did the team articulate the problem statement and support it with relevant statistics, data or evidence?","Is the proposed solution addressing a meaningful need for the identified users/stakeholders?","How well has the team researched existing solutions and competitors?","Is the proposed solution feasible and unique?","How would you rate the overall quality of the Ideation submission?","Additional feedback to candidate"],
-"Design":["How effectively does the design demonstrate the proposed solution?","How well does the design address the identified problem?","How effectively has the team demonstrated the core features?","How feasible is the design from a technical perspective?","How would you rate the overall quality of the Design submission?","Additional feedback to candidate"],
-"Build":["How effectively has the team implemented the proposed solution?","How well does the implementation address the identified problem?","How effectively has the team demonstrated the core features?","How feasible is the implementation from a technical perspective?","How would you rate the overall quality of the Build submission?","Additional feedback to candidate"],
-"Demo":["How effectively does the final solution address the stated problem?","How well does the solution demonstrate its key features?","How effectively has the team demonstrated testing and validation?","How feasible and sustainable is the proposed solution?","How would you rate the overall quality of the final submission?","Additional feedback to candidate"]}
+    "Ideation":[
+        "User and Context: How clearly has the student identified an everyday problem?",
+        "Observation & Interviews: How well has the student observed the context and conducted interviews?",
+        "Evidence & Quotes: How effectively has the student captured 3 evidence-based observations and 2 relevant quotes?",
+        "How Might We (HMW): How clearly has the student framed the problem and created a relevant 'How Might We' question?",
+        "Three Possible Solutions: How creatively and effectively has the student sketched 3 different solutions addressing the identified problem?",
+        "Additional feedback: Provide constructive feedback on what stood out as good points and what needs to be improved."
+    ],
+    "Design":[
+        "Research Plan & Participant Selection: Is the research goal clear? Has the student conducted quality interviews and used open-ended questions?",
+        "Face-to-Face Interviews & Evidence: Are the notes relevant, anonymous, and based on real experiences? Are quality evidence-based observations provided? How relevant and meaningful are the quotes?",
+        "AEIOU Context Observation: How well has the student documented Activities, Environment, Interactions, Objects, and Users to understand the situation? Are the notes specific and based on actual observations?",
+        "Mind Map: Is the mind map properly developed? How would you rate the overall quality and completeness of the submission?",
+        "Empathy: Are SAY, DO, THINK, and FEEL completed appropriately? Are direct statements and observed actions clearly separated from interpretations or hypotheses?",
+        "Additional feedback: Provide constructive feedback on what stood out as good points and what needs to be improved."
+    ],
+    "Build":[
+        "User Persona Clarity: How clearly has the student identified and described the target user, including their goals, needs, behaviors, and pain points?",
+        "User Understanding & Empathy: How well does the persona reflect the user's real challenges, context, and experiences related to the selected problem statement?",
+        "User Journey Mapping: How effectively has the student mapped the user's journey, including stages, actions, emotions, challenges, and pain points?",
+        "Pain Point Identification: How well has the student identified meaningful pain points and opportunities for improvement throughout the user journey?",
+        "Additional feedback: Provide constructive feedback on what stood out as good points and what needs to be improved."
+    ],
+    "Demo":[
+        "Problem Reframing – HMW Statement: How effectively does the HMW statement reframe the selected problem statement?",
+        "Brainstorming – Idea Generation: How creative, diverse, and relevant are the generated ideas in addressing the HMW statement?",
+        "Idea Shortlisting: How logically and effectively has the team shortlisted the ideas?",
+        "Final Idea Selection – Justification: How convincingly does the team justify its final idea selection based on feasibility, user impact, innovation, and evaluation results?",
+        "Additional feedback: Provide constructive feedback on what stood out as good points and what needs to be improved."
+    ]
+}
 
 def extract_document(filename,data):
  ext=Path(filename or '').suffix.lower()
@@ -66,19 +94,30 @@ def normalize_rating(v):
   if re.search(r'\b'+re.escape(phrase)+r'\b',v): return rating
  return 'Incomplete'
 
-def normalize_answers(raw,questions):
- lookup={}
- for x in raw if isinstance(raw,list) else []:
-  if isinstance(x,dict) and str(x.get('question','')).strip(): lookup[str(x['question']).strip()]=x.get('answer',x.get('rating',''))
- out=[]
- for i,q in enumerate(questions):
-  a=lookup.get(q,'')
-  a=normalize_rating(a) if i<5 else (str(a or '').strip() or 'No additional feedback provided.')
-  item={'question':q,'answer':a}
-  if i < 5:
-   item['rating_score']=RATING_SCORES[a]
-  out.append(item)
- return out
+def normalize_answers(raw, questions, phase):
+    """Normalize phase answers; only the configured first N questions are rated."""
+    rated_count = RATED_QUESTIONS[phase]
+    lookup = {}
+    raw_items = raw if isinstance(raw, list) else []
+    for item in raw_items:
+        if isinstance(item, dict) and str(item.get("question", "")).strip():
+            lookup[str(item["question"]).strip()] = item.get("answer", item.get("rating", ""))
+
+    out = []
+    for index, question in enumerate(questions):
+        answer = lookup.get(question, "")
+        # If Gemini slightly changes a question label, use its answer by position.
+        if not answer and index < len(raw_items) and isinstance(raw_items[index], dict):
+            answer = raw_items[index].get("answer", raw_items[index].get("rating", ""))
+        if index < rated_count:
+            answer = normalize_rating(answer)
+            item = {"question": question, "answer": answer,
+                    "rating_score": RATING_SCORES[answer]}
+        else:
+            answer = str(answer or "").strip() or "No additional feedback provided."
+            item = {"question": question, "answer": answer}
+        out.append(item)
+    return out
 
 def add_rating_scores_to_report(report):
  """Ensure report question ratings include their numeric rating scores."""
@@ -109,34 +148,46 @@ def normalize_compliance(raw):
  return out
 
 def create_prompt(name, project_id, project_name, phase, guidelines="", submission="", sample_reference=""):
- qs = PHASES[phase]
- qtext = "\n".join(f"Q{i}: {q}" for i, q in enumerate(qs, 1))
- if phase == "Ideation":
-  guideline_section = guidelines[:20000] if guidelines.strip() else "No readable guideline text was supplied."
-  sample_section = sample_reference[:15000] if sample_reference.strip() else "No separate sample project PPT was supplied. Do not infer mandatory requirements from a missing sample."
-  ideation_instructions = '''
-PHASE SCOPE — IDEATION ONLY:
-The guideline document and sample project PPT apply ONLY to the Ideation phase.
-The OFFICIAL GUIDELINES define explicit mandatory requirements and evaluation criteria. The SAMPLE PROJECT PPT is only an example to help students understand structure, presentation, and expected level of detail. Its topic, domain, project title, technology, features, and solution are NOT mandatory just because they appear in the sample.
-Evaluate the student's own project idea. Do not penalize a different topic from the sample. Extract requirements for Part B only from explicit official guideline requirements, not illustrative sample content. If formal requirements and examples appear mixed together and cannot be distinguished, do not assume the example topic is mandatory.
-'''
-  compliance_instructions = '''PART B — IDEATION GUIDELINE COMPLIANCE:
-Extract every distinct actionable requirement explicitly stated in the official Ideation guidelines. Do not convert the sample PPT's topic/title/features into requirements. Search the student submission for semantic evidence; synonyms and equivalent wording count. For each requirement return status exactly one of Satisfied, Partially Satisfied, Not Satisfied, Not Applicable. Missing evidence is Not Satisfied, not Not Applicable. Include requirement, evidence (quote briefly or faithfully paraphrase; say when none is found), and gap/improvement. A feature being mentioned is not proof it was implemented or tested. Do not invent statistics, tests, page numbers, or citations. If no explicit requirements can be extracted, return an empty list and mention the limitation in feedback. Keep compliance separate from phase ratings.'''
- else:
-  guideline_section = "NOT APPLICABLE: This guideline document is used only for the Ideation phase. Do not use or infer any requirements from it for this evaluation."
-  sample_section = "NOT APPLICABLE: The sample project PPT is used only for the Ideation phase. Do not use its topic, domain, content, format, or features to evaluate this phase."
-  ideation_instructions = '''
-PHASE SCOPE — NON-IDEATION:
-This is a Design, Build, or Demo evaluation. Evaluate the student's actual submission using only the selected phase's questions and the phase-appropriate evidence present in the student submission. The Ideation guideline document and sample project PPT do not apply to this phase and must not affect ratings, feedback, suggestions, or requirements. Do not include any claim that the student failed to follow the Ideation guideline/sample PPT.
-'''
-  compliance_instructions = '''PART B — GUIDELINE COMPLIANCE:
-Guideline compliance is only performed during the Ideation phase. For this Design, Build, or Demo evaluation, return an empty guideline_compliance array: []. Do not extract or assess requirements from the Ideation guideline document or sample project PPT.'''
- return f'''You are Evalora AI, an evidence-based project evaluator. Perform (A) phase-specific evaluation and (B) guideline compliance only where applicable. Compare meaning and evidence, not literal wording. Never invent evidence.
+    questions = PHASES[phase]
+    rated_count = RATED_QUESTIONS[phase]
+    question_text = "\n".join(f"Q{i}: {question}" for i, question in enumerate(questions, 1))
+
+    if phase == "Ideation":
+        guideline_section = guidelines[:20000] if guidelines.strip() else "No readable guideline text was supplied."
+        sample_section = sample_reference[:15000] if sample_reference.strip() else "No separate sample project PPT was supplied. Do not infer mandatory requirements from a missing sample."
+        phase_scope = '''PHASE SCOPE — IDEATION ONLY:
+The official guideline document and sample project PPT apply ONLY to Ideation. Official guidelines define explicit mandatory requirements. The sample PPT is illustrative only; its topic, domain, title, technology, features, and solution are NOT mandatory. Evaluate the student's own work and do not penalize a different topic. Extract compliance requirements only from explicit official guideline requirements, never from illustrative sample content.'''
+        compliance_instructions = '''GUIDELINE COMPLIANCE:
+Extract each distinct actionable requirement explicitly stated in the official Ideation guidelines. Do not convert sample PPT content into requirements. Check the student submission for semantic evidence; equivalent wording counts. For each requirement return status exactly one of Satisfied, Partially Satisfied, Not Satisfied, Not Applicable, plus evidence and gap/improvement. Missing evidence is Not Satisfied, not Not Applicable. Do not invent statistics, tests, page numbers, or citations. If no explicit requirements can be extracted, return an empty array and mention the limitation in feedback.'''
+    else:
+        guideline_section = "NOT APPLICABLE. Ideation guidelines must not influence this phase."
+        sample_section = "NOT APPLICABLE. The Ideation sample PPT must not influence this phase."
+        phase_scope = f"PHASE SCOPE — {phase.upper()}: Evaluate only the student's actual submission against the {phase} questions below. Do not use Ideation guidelines or sample PPT to rate this phase."
+        compliance_instructions = 'Return "guideline_compliance": [] for this phase.'
+
+    rating_questions = "\n".join(f"Q{i}: {questions[i-1]}" for i in range(1, rated_count + 1))
+    feedback_question = questions[-1]
+    example_answers = []
+    for i, question in enumerate(questions, 1):
+        example_answers.append({"question": question, "answer": "Good" if i <= rated_count else "Constructive, evidence-based feedback."})
+    output_example = {
+        "phase_answers": example_answers,
+        "ai_confidence_score": 80,
+        "answer_accuracy": 90,
+        "feedback": "Evidence-based overall feedback.",
+        "suggestions": "Specific actionable suggestions.",
+        "guideline_compliance": []
+    }
+
+    return f'''You are Evalora AI, an evidence-based project evaluator. Compare meaning and evidence, not literal wording. Never invent evidence.
 
 STUDENT DETAILS: Name={name}; Project ID={project_id}; Project={project_name}; Phase={phase}
+
 PHASE QUESTIONS:
-{qtext}
-{ideation_instructions}
+{question_text}
+
+{phase_scope}
+
 OFFICIAL GUIDELINES INPUT:
 {guideline_section}
 
@@ -146,15 +197,25 @@ SAMPLE PROJECT PPT / REFERENCE INPUT:
 STUDENT SUBMISSION:
 {submission[:30000]}
 
-PART A — PHASE-SPECIFIC RATINGS:
-CONSISTENCY RULES (MANDATORY): Apply the same rubric consistently on every evaluation. Judge only evidence present in the student submission; do not reward or penalize writing style, project topic, or similarity to the sample unless the selected question explicitly assesses it. For each Q1-Q5, internally identify the exact supporting evidence and the most important missing evidence before choosing a rating. Use these fixed thresholds: Outstanding = all key elements are explicitly evidenced with specific details and no material gap; Very Good = most key elements are evidenced with only minor gaps; Good = core element is present but one or more meaningful details/evidence are missing; Needs Improvement = major evidence or key elements are missing; Incomplete = the answer/section is absent, unreadable, or not assessable. Do not upgrade a rating based on generic claims without evidence. If evidence is ambiguous, choose the lower rating that the evidence clearly supports. Q1-Q4 must each be judged against their own question, and Q5 must summarize the quality of the whole submission using the same thresholds. Never change a rating merely to create score variation.
-Evaluate Q1-Q5 independently using the student's submission and the selected phase's criteria. For Ideation, use explicit official guidelines as relevant but never treat sample topic/content as mandatory. For Design, Build, and Demo, use the student submission and the selected phase's questions only; do not use the Ideation guideline or sample PPT. Return only these exact ratings: Outstanding, Very Good, Good, Needs Improvement, Incomplete. Outstanding=strong evidence/no major gaps; Very Good=minor gaps; Good=some meaningful details missing; Needs Improvement=major gaps; Incomplete=absent/not assessable. Q5 is an independent overall quality rating. Q6 is constructive feedback, not a rating. Give specific actionable suggestions grounded in the student's own project. ai_confidence_score is 0-100 confidence in the readability and completeness of the student evidence, not confidence that the project matches the sample. answer_accuracy is a separate AI-estimated 0-100 assessment of how accurately the ratings, feedback, and suggestions reflect evidence in the student's submission. Be conservative: deduct for unsupported claims, overlooked contradictory evidence, or conclusions not justified by the submission. This is an AI estimate, not independently verified ground-truth accuracy. Do not return overall score; app calculates it. Mapping: Outstanding 100, Very Good 85, Good 70, Needs Improvement 40, Incomplete 0.
+RATING INSTRUCTIONS:
+Evaluate exactly the first {rated_count} questions as independent ratings. The final question is written feedback only and MUST NOT receive a rating or numeric score.
+For each rated question, judge only evidence relevant to that question. Internally identify supporting evidence and important missing evidence before choosing a rating. Apply these fixed thresholds consistently:
+- Outstanding: all key elements are explicitly evidenced with specific details and no material gap.
+- Very Good: most key elements are evidenced with only minor gaps.
+- Good: the core element is present but meaningful details or evidence are missing.
+- Needs Improvement: major evidence or key elements are missing.
+- Incomplete: the answer/section is absent, unreadable, or not assessable.
+Do not upgrade ratings based on generic claims. If evidence is ambiguous, choose the lower rating clearly supported. Do not change ratings merely to create score variation.
+Return only these exact rating labels: Outstanding, Very Good, Good, Needs Improvement, Incomplete.
+The final question ({feedback_question}) must contain constructive written feedback, not a rating label.
+Provide specific actionable suggestions grounded in the student's submission.
+ai_confidence_score is 0-100 confidence in readability and completeness of the student evidence. answer_accuracy is a separate conservative AI-estimated 0-100 assessment of how accurately ratings, feedback, and suggestions reflect the submission; it is not independently verified ground truth. Do not calculate or return overall score; the application calculates the average of the {rated_count} rated questions.
+Rating mapping: Outstanding=100, Very Good=85, Good=70, Needs Improvement=40, Incomplete=0.
 
 {compliance_instructions}
 
-Return valid JSON only, no markdown fences, with exactly this structure and actual results:
-{{"phase_answers":[{{"question":"{qs[0]}","answer":"Good"}},{{"question":"{qs[1]}","answer":"Very Good"}},{{"question":"{qs[2]}","answer":"Needs Improvement"}},{{"question":"{qs[3]}","answer":"Good"}},{{"question":"{qs[4]}","answer":"Needs Improvement"}},{{"question":"{qs[5]}","answer":"Constructive feedback."}}],"ai_confidence_score":80,"answer_accuracy":90,"feedback":"Evidence-based overall feedback.","suggestions":"Specific actionable suggestions.","guideline_compliance":[]}}
-Example values are structural only; generate actual answers from the documents. For Ideation, populate guideline_compliance with actual requirement-level results; for Design, Build, or Demo, return an empty array.'''
+Return valid JSON only, without markdown fences, following this exact structure. Example values are structural only; generate actual answers from the documents:
+{json.dumps(output_example, ensure_ascii=False)}'''
 
 def call_gemini(prompt):
  # Use Gemini 3.5 Flash-Lite only. Limit output size to reduce latency and
@@ -305,9 +366,10 @@ async def evaluate(
   # including when the same document was submitted earlier. Each result gets
   # its own new row in Google Sheets; no old score is reused.
   result, model = call_gemini(create_prompt(name, project_id, project_name, phase, guidelines, submission, sample_text))
-  answers = normalize_answers(result.get('phase_answers', []), PHASES[phase])
+  rated_count = RATED_QUESTIONS[phase]
+  answers = normalize_answers(result.get('phase_answers', []), PHASES[phase], phase)
   compliance = normalize_compliance(result.get('guideline_compliance', [])) if phase == 'Ideation' else []
-  score = round(sum(RATING_SCORES[x['answer']] for x in answers[:5]) / 5, 2)
+  score = round(sum(x['rating_score'] for x in answers[:rated_count]) / rated_count, 2)
   try:
    confidence = float(result.get('ai_confidence_score', 0))
   except (ValueError, TypeError):
@@ -319,13 +381,17 @@ async def evaluate(
    answer_accuracy = ''
   feedback = str(result.get('feedback', '')).strip() or 'No overall feedback provided.'
   suggestions = str(result.get('suggestions', '')).strip() or 'No suggestions provided.'
-  questions = '\n\n'.join((f"Q{i}: {x['question']}\nRating: {x['answer']} | Rating Score: {x['rating_score']}/100" if i <= 5 else f"Q{i}: {x['question']}\nFeedback: {x['answer']}") for i, x in enumerate(answers, 1))
+  questions = '\n\n'.join(
+   (f"Q{i}: {x['question']}\nRating: {x['answer']} | Rating Score: {x['rating_score']}/100"
+    if i <= rated_count else f"Q{i}: {x['question']}\nFeedback: {x['answer']}")
+   for i, x in enumerate(answers, 1)
+  )
   lines = ['# Evaluation Results', '', f'**Student:** {name}', f'**Project ID:** {project_id}', f'**Project:** {project_name}', f'**Phase:** {phase}', '', '## Overall Score: ' + str(score) + '/100', '', f'**AI Confidence:** {confidence}/100', '', '## Phase Ratings', '']
-  for i, x in enumerate(answers[:5], 1):
+  for i, x in enumerate(answers[:rated_count], 1):
    lines += [f"### Q{i}: {x['question']}", '', f"**Rating:** {x['answer']}", '', f"**Rating Score:** {x['rating_score']}/100", '']
-  lines += ['## Additional Feedback', '', answers[5]['answer'], '', '## Overall Feedback', '', feedback, '', '## Suggestions', '', suggestions, '', compliance_report(compliance, phase)]
+  lines += ['## Additional Feedback', '', answers[rated_count]['answer'], '', '## Overall Feedback', '', feedback, '', '## Suggestions', '', suggestions, '', compliance_report(compliance, phase)]
   report='\n'.join(lines)
-  phase_ratings=[{'question_number':i,'question':x['question'],'rating':x['answer'],'rating_score':x['rating_score']} for i,x in enumerate(answers[:5],1)]
+  phase_ratings=[{'question_number':i,'question':x['question'],'rating':x['answer'],'rating_score':x['rating_score']} for i,x in enumerate(answers[:rated_count],1)]
   sheet_row=[name, project_id, project_name, phase, questions, confidence, feedback, suggestions, score, model, answer_accuracy]
   append_to_google_sheet(sheet_row)
   compliance_status = 'Ideation guideline compliance included.' if phase == 'Ideation' else 'Ideation guideline/sample PPT skipped for this phase.'
