@@ -182,32 +182,63 @@ def call_gemini(prompt):
   raise RuntimeError(f'{model} evaluation failed: {str(e)[:700]}') from e
 
 def connect_sheets():
- """Connect to the visible evaluations sheet and keep it to columns A:K.
+ """Connect to the evaluations worksheet and enforce the A:K schema.
 
- Each request is evaluated anew; this function does not create or use a cache.
- If an older version added Input Fingerprint and Cached Report in columns L:M,
- those trailing columns are removed while the existing A:K evaluation records
- are preserved.
+ Existing rows are retained. When headers have changed or been reordered,
+ known columns are migrated by header name before the standard header row is
+ written. Unknown/missing columns are left blank rather than mislabelled.
  """
  raw=os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')
- if not raw: raise ValueError('GOOGLE_SERVICE_ACCOUNT_JSON is missing from Vercel Environment Variables.')
- creds=Credentials.from_service_account_info(json.loads(raw),scopes=['https://www.googleapis.com/auth/spreadsheets','https://www.googleapis.com/auth/drive'])
+ if not raw:
+  raise ValueError('GOOGLE_SERVICE_ACCOUNT_JSON is missing from Vercel Environment Variables.')
+ creds=Credentials.from_service_account_info(
+  json.loads(raw),
+  scopes=['https://www.googleapis.com/auth/spreadsheets','https://www.googleapis.com/auth/drive']
+ )
  book=gspread.authorize(creds).open_by_key(SPREADSHEET_ID)
  try:
   ws=book.worksheet(WORKSHEET)
  except gspread.WorksheetNotFound:
   ws=book.add_worksheet(title=WORKSHEET,rows=1000,cols=len(HEADERS))
+  ws.update(range_name='A1:K1',values=[HEADERS],value_input_option='RAW')
+  return ws
 
  old_values=ws.get_all_values()
  old_headers=old_values[0] if old_values else []
- if old_headers and old_headers[:len(BASE_HEADERS)] != BASE_HEADERS:
-  raise ValueError('Worksheet row 1 must begin with these nine headers: '+' | '.join(BASE_HEADERS))
 
- # The two requested cache columns are not needed. Keep only A:K and preserve
- # all existing evaluation rows in those columns.
- if ws.col_count != len(HEADERS):
-  ws.resize(cols=len(HEADERS))
- ws.update(range_name='A1:K1',values=[HEADERS],value_input_option='RAW')
+ def header_key(value):
+  return re.sub(r'[^a-z0-9]+','',str(value or '').strip().lower())
+
+ # Match columns by normalized header text, so spacing/case differences and
+ # reordered columns do not cause the old values to be assigned to wrong fields.
+ old_index={}
+ for index, header in enumerate(old_headers):
+  key=header_key(header)
+  if key and key not in old_index:
+   old_index[key]=index
+
+ expected_keys=[header_key(h) for h in HEADERS]
+ headers_match=(len(old_headers)>=len(HEADERS) and
+                [header_key(h) for h in old_headers[:len(HEADERS)]]==expected_keys)
+
+ if not headers_match:
+  migrated=[HEADERS]
+  for old_row in old_values[1:]:
+   new_row=[]
+   for key in expected_keys:
+    old_col=old_index.get(key)
+    new_row.append(old_row[old_col] if old_col is not None and old_col<len(old_row) else '')
+   migrated.append(new_row)
+  # Ensure the worksheet has enough rows/columns before rewriting A:K.
+  required_rows=max(ws.row_count,len(migrated),2)
+  if ws.row_count != required_rows or ws.col_count != len(HEADERS):
+   ws.resize(rows=required_rows,cols=len(HEADERS))
+  ws.update(range_name=f'A1:K{len(migrated)}',values=migrated,value_input_option='RAW')
+ else:
+  # Remove any obsolete columns after K while retaining the existing rows.
+  if ws.col_count != len(HEADERS):
+   ws.resize(cols=len(HEADERS))
+  ws.update(range_name='A1:K1',values=[HEADERS],value_input_option='RAW')
  return ws
 
 def append_to_google_sheet(row):
